@@ -2,26 +2,49 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import os
+import time
 import uuid
-from typing import Any, AsyncIterable, Dict, List, Optional
+from typing import Any, Dict, List, Optional
 
 from dotenv import load_dotenv
 
-from fastapi import FastAPI, Request
+from fastapi import FastAPI, Request, BackgroundTasks, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import StreamingResponse
+from fastapi.responses import JSONResponse
 from langchain_core.prompts import ChatPromptTemplate
 from langchain_core.tools import tool
 from langchain_core.output_parsers import StrOutputParser
 from langchain_openai import ChatOpenAI
+from stream_chat import StreamChat
 
 # Load .env so OPENAI_API_KEY, OPENAI_MODEL, FRONTEND_ORIGIN are present
 load_dotenv()
 
+# Configure logging
+# Set to DEBUG to capture all logs
+logging.basicConfig(
+    level=logging.DEBUG,
+    format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
+    force=True,
+)
+logger = logging.getLogger("app")
+
 FRONTEND_ORIGIN = os.getenv("FRONTEND_ORIGIN", "http://localhost:3000")
 OPENAI_MODEL = os.getenv("OPENAI_MODEL", "gpt-4o-mini")
 OPENAI_API_KEY = os.getenv("OPENAI_API_KEY")
+
+# GetStream.io credentials
+STREAM_API_KEY = os.getenv("STREAM_API_KEY")
+STREAM_API_SECRET = os.getenv("STREAM_API_SECRET")
+
+# Initialize GetStream client
+stream_client = StreamChat(api_key=STREAM_API_KEY, api_secret=STREAM_API_SECRET)
+
+# Default channel for our chat app
+CHANNEL_TYPE = "messaging"
+CHANNEL_ID = "ai-assistant"
 
 app = FastAPI(title="FastAPI + LangChain • UI Message Data Stream")
 
@@ -34,6 +57,7 @@ app.add_middleware(
 )
 
 # ---------- Tools matching your Next.js route ----------
+
 
 @tool
 def showStockInformation(symbol: str, numOfMonths: int) -> list[dict[str, Any]]:
@@ -55,7 +79,13 @@ def showStockInformation(symbol: str, numOfMonths: int) -> list[dict[str, Any]]:
         d = date(y, m, min(today.day, 28))
         base_value = 100 + i * 50
         noise = (i * 37) % 101
-        out.append({"date": d.isoformat(), "value": base_value + noise, "symbol": symbol.upper()})
+        out.append(
+            {
+                "date": d.isoformat(),
+                "value": base_value + noise,
+                "symbol": symbol.upper(),
+            }
+        )
     return out
 
 
@@ -93,7 +123,10 @@ TOOLS = [showStockInformation, showFlightStatus, startVendorOnboarding]
 
 PROMPT = ChatPromptTemplate.from_messages(
     [
-        ("system", "You are a helpful assistant that can answer questions and help with tasks"),
+        (
+            "system",
+            "You are a helpful assistant that can answer questions and help with tasks",
+        ),
         ("user", "{input}"),
     ]
 )
@@ -107,11 +140,12 @@ final_text_chain = PROMPT | llm | StrOutputParser()
 
 # ---------- Helpers ----------
 
-def _sse(payload: Dict[str, Any]) -> bytes:
-    return f"data: {json.dumps(payload, ensure_ascii=False)}\n\n".encode("utf-8")
+
+# Renamed helper functions to make them public
+# The _sse function is no longer needed as we're using GetStream.io for all communication
 
 
-def _extract_user_text(messages: List[dict]) -> str:
+def extract_user_text(messages: List[dict]) -> str:
     """
     UI messages: [{ role, parts: [{ type: 'text', text }, ...] }, ...]
     Return the most recent user text.
@@ -124,116 +158,208 @@ def _extract_user_text(messages: List[dict]) -> str:
     return ""
 
 
-async def _final_text_stream(summary_text: str) -> AsyncIterable[bytes]:
+def get_or_create_user(user_id: str = "default-user") -> Dict[str, Any]:
     """
-    Stream the final assistant text as text-* parts.
-    Now yields string tokens thanks to StrOutputParser.
+    Get or create a user in GetStream.io
     """
-    text_id = f"text_{uuid.uuid4().hex}"
-    yield _sse({"type": "text-start", "id": text_id})
-    async for token in final_text_chain.astream({"input": summary_text}):
-        if token:
-            yield _sse({"type": "text-delta", "id": text_id, "delta": token})
-            await asyncio.sleep(0)
-    yield _sse({"type": "text-end", "id": text_id})
+    try:
+        # Try to get the user
+        user = stream_client.query_users({"id": user_id})["users"]
+        if user:
+            logger.debug(f"Found existing user: {user_id}")
+            return user[0]
+    except Exception as e:
+        logger.debug(f"Error querying user: {str(e)}")
+
+    # Create user if it doesn't exist
+    try:
+        logger.debug(f"Creating new user: {user_id}")
+        user = {
+            "id": user_id,
+            "name": f"User {user_id}",
+            # Add extra data to ensure user has permissions
+            "role": "admin",  # Give admin role for testing
+        }
+        stream_client.upsert_user(user)
+        return user
+    except Exception as e:
+        logger.error(f"Error creating user: {str(e)}")
+        raise
 
 
-async def _maybe_run_tool(user_text: str) -> Optional[Dict[str, Any]]:
+def get_or_create_channel(
+    channel_id: str = CHANNEL_ID, user_id: str = "default-user"
+) -> Dict[str, Any]:
     """
-    Ask the model whether a tool should run. Execute the first tool call if present.
+    Get or create a channel in GetStream.io
     """
-    ai_msg = await (PROMPT | llm_with_tools).ainvoke({"input": user_text})
-    tool_calls = getattr(ai_msg, "tool_calls", None)
-    if not tool_calls:
-        return None
+    try:
+        # Create the channel if it doesn't exist or get it if it does
+        channel = stream_client.channel(
+            CHANNEL_TYPE, channel_id, {"name": f"AI Assistant - {channel_id}"}
+        )
+        # Either use created_by_id in data or user_id in create(), not both
+        channel.create(user_id)
+        return channel
+    except Exception as e:
+        logger.error(f"Error creating/getting channel: {str(e)}")
+        raise
 
-    tc = tool_calls[0]
-    name = tc.get("name")
-    args = tc.get("args", {}) or {}
-    tool_fn = next((t for t in TOOLS if t.name == name), None)
-    if tool_fn is None:
-        return None
 
-    output = tool_fn.func(**args)
-    return {
-        "tool_call_id": f"call_{uuid.uuid4().hex}",
-        "tool_name": name,
-        "tool_input": args,
-        "tool_output": output,
-    }
+# Import the handler
+from api.stream_handler import GetStreamHandler
+
+# Initialize the handler
+stream_handler = GetStreamHandler(
+    stream_client, llm_with_tools, TOOLS, final_text_chain
+)
+
+
+# The _maybe_run_tool functionality has been moved to the GetStreamHandler class
+# and is no longer needed here
+
 
 @app.get("/healthz")
 def healthz() -> Dict[str, str]:
     return {"status": "ok"}
 
 
+@app.get("/api/initialize")
+async def initialize(user_id: str = "default-user") -> JSONResponse:
+    """
+    Initialize a new chat session with GetStream.io.
+    Returns the necessary information for the frontend to connect directly to GetStream.io.
+    """
+    logger.info(f"🔍 FastAPI: /api/initialize called with user_id: {user_id}")
+    try:
+        # Create or get the user
+        logger.info(f"🔍 FastAPI: Getting or creating user: {user_id}")
+        user = get_or_create_user(user_id)
+        logger.info(f"🔍 FastAPI: User data: {user}")
+
+        # Generate a token for the user with extended expiration
+        logger.info(f"🔍 FastAPI: Generating token for user: {user_id}")
+        token = stream_client.create_token(user_id, exp=int(time.time()) + 60 * 60 * 24)
+        logger.info(f"🔍 FastAPI: Token generated: {token[:20]}...")
+
+        # Get default channel info
+        logger.info(f"🔍 FastAPI: Getting or creating channel: {CHANNEL_ID}")
+        channel = get_or_create_channel(CHANNEL_ID, user_id)
+        logger.info(f"🔍 FastAPI: Channel info: {channel.id}")
+
+        response_data = {
+            "user": user,
+            "token": token,
+            "channel": {"id": channel.id, "type": CHANNEL_TYPE},
+            "api_key": STREAM_API_KEY,
+        }
+
+        logger.info(
+            f"🔍 FastAPI: Returning initialization data with API key: {STREAM_API_KEY}"
+        )
+        return JSONResponse(response_data)
+    except Exception as e:
+        logger.error(f"Error initializing: {str(e)}")
+        return JSONResponse(
+            {"error": "Failed to initialize", "details": str(e)}, status_code=500
+        )
+
+
+@app.get("/api/messages/{channel_id}")
+async def get_messages(channel_id: str = CHANNEL_ID, limit: int = 50) -> JSONResponse:
+    """
+    Get messages from a GetStream.io channel
+    """
+    try:
+        # Get or create channel
+        channel = stream_client.channel(CHANNEL_TYPE, channel_id)
+
+        # Query messages
+        response = channel.query(messages_limit=limit)
+
+        return JSONResponse(
+            content={
+                "messages": response.get("messages", []),
+                "channel": response.get("channel", {}),
+            }
+        )
+    except Exception as e:
+        logger.error(f"Error getting messages: {str(e)}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.post("/api/token")
+async def generate_token(request: Request) -> JSONResponse:
+    """
+    Generate a GetStream.io token for a user
+    """
+    try:
+        body = await request.json()
+        user_id = body.get("user_id", "default-user")
+
+        # Get or create user
+        user = get_or_create_user(user_id)
+
+        # Generate token with additional permissions for reading channels and messages
+        token = stream_client.create_token(user_id, exp=int(time.time()) + 60 * 60 * 24)
+
+        return JSONResponse(content={"token": token, "user": user})
+    except Exception as e:
+        logger.error(f"Error generating token: {str(e)}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+
 @app.post("/api/chat")
-async def chat(request: Request) -> StreamingResponse:
+async def chat(request: Request) -> JSONResponse:
+    """
+    New chat endpoint that processes a message and returns connection info.
+    The actual message processing and response happens asynchronously via GetStream.io.
+    """
+    logger.debug("Chat endpoint called with WebSocket approach")
     body = await request.json()
     messages = body.get("messages", [])
-    initial_user_text = _extract_user_text(messages)
+    user_id = body.get("user_id", "default-user")
+    channel_id = body.get("channel_id", CHANNEL_ID)
+    initial_user_text = extract_user_text(messages)
 
-    async def event_stream() -> AsyncIterable[bytes]:
-        # Required start event
-        yield _sse({"type": "start", "messageId": f"msg_{uuid.uuid4().hex}"})
+    # Generate message ID
+    message_id = f"msg_{uuid.uuid4().hex}"
 
-        # Optional lightweight reasoning preview
-        reason_id = f"reason_{uuid.uuid4().hex}"
+    try:
+        # Get or create user and channel
+        user = get_or_create_user(user_id)
+        channel = get_or_create_channel(channel_id, user_id)
 
-        yield _sse({"type": "reasoning-start", "id": reason_id})
-        yield _sse({"type": "reasoning-delta", "id": reason_id, "delta": "Analyzing user request and intent."})
-        yield _sse({"type": "reasoning-end", "id": reason_id})
+        # Note: We don't need to send the user message from the backend
+        # since it's already sent by the frontend directly through GetStream
 
-        # Run tool if the model asks for it
-        phase = await _maybe_run_tool(initial_user_text)
-        summary_text = initial_user_text
-
-        if phase:
-            yield _sse({
-                "type": "tool-input-start",
-                "toolCallId": phase["tool_call_id"],
-                "toolName": phase["tool_name"],
-            })
-            yield _sse({
-                "type": "tool-input-available",
-                "toolCallId": phase["tool_call_id"],
-                "toolName": phase["tool_name"],
-                "input": phase["tool_input"],
-            })
-            yield _sse({
-                "type": "tool-output-available",
-                "toolCallId": phase["tool_call_id"],
-                "output": phase["tool_output"],
-            })
-
-            # Emit typed data-* blocks useful for UI rendering
-            tool_name = phase["tool_name"]
-            if tool_name == "showStockInformation":
-                yield _sse({"type": "data-stocks", "data": phase["tool_output"]})
-            elif tool_name == "showFlightStatus":
-                yield _sse({"type": "data-flight", "data": phase["tool_output"]})
-            elif tool_name == "startVendorOnboarding":
-                yield _sse({"type": "data-onboarding", "data": phase["tool_output"]})
-
-            yield _sse({"type": "finish-step"})
-
-            summary_text = (
-                f"{initial_user_text}\n\nTool result ({tool_name}): "
-                f"{json.dumps(phase['tool_output'])}\n"
-                "Write a concise, helpful final answer."
+        # Process the message in the background (no await)
+        # This allows us to return immediately while processing continues
+        asyncio.create_task(
+            stream_handler.process_message(
+                channel=channel,
+                user_id=user_id,
+                message_text=initial_user_text,
+                message_id=message_id,
             )
+        )
 
-        # Final streamed assistant text
-        async for part in _final_text_stream(summary_text):
-            yield part
-
-        # Finish and terminator
-        yield _sse({"type": "finish"})
-        yield b"data: [DONE]\n\n"
-
-    headers = {
-        "x-vercel-ai-ui-message-stream": "v1",
-        "Cache-Control": "no-cache",
-        "Connection": "keep-alive",
-    }
-    return StreamingResponse(event_stream(), media_type="text/event-stream", headers=headers)
+        # Return connection information to the client
+        return JSONResponse(
+            {
+                "status": "processing",
+                "message_id": message_id,
+                "channel_id": channel.id,
+                "channel_type": CHANNEL_TYPE,
+                "connection_info": {
+                    "api_key": STREAM_API_KEY,  # This should be the public API key
+                    "user_id": user_id,
+                    "token": stream_client.create_token(user_id),
+                },
+            }
+        )
+    except Exception as e:
+        logger.error(f"Error processing chat: {str(e)}")
+        return JSONResponse(
+            {"error": "Failed to process message", "details": str(e)}, status_code=500
+        )

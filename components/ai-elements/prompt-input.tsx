@@ -196,6 +196,14 @@ export const PromptInputButton = ({
   );
 };
 
+// Define chat states to match those in stream-page.tsx
+type ChatStatus = 
+  | 'idle'        // Ready to accept new input
+  | 'sending'     // User message is being sent
+  | 'thinking'    // AI is processing the message
+  | 'streaming'   // AI is generating a response
+  | 'error';      // Error state
+
 export type PromptInputSubmitProps = ComponentProps<typeof Button> & {
   status?: ChatStatus;
 };
@@ -210,7 +218,8 @@ export const PromptInputSubmit = ({
 }: PromptInputSubmitProps) => {
   let Icon = <SendIcon className="size-4" />;
 
-  if (status === 'submitted') {
+  // Handle all possible states
+  if (status === 'sending' || status === 'thinking') {
     Icon = <Loader2Icon className="size-4 animate-spin" />;
   } else if (status === 'streaming') {
     Icon = <SquareIcon className="size-4" />;

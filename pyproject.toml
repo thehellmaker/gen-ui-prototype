@@ -10,6 +10,7 @@ dependencies = [
     "langchain-openai>=0.3.30",
     "python-dotenv>=1.1.1",
     "uvicorn>=0.35.0",
+    "stream-chat>=5.0.0",
 ]
 
 [project.scripts]
